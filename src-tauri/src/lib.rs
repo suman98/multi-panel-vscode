@@ -476,7 +476,7 @@ pub fn run() {
                 // webviews too, not just our own page — that's where the
                 // blocked pop-ups come from.
                 .initialization_script_for_all_frames(popup_bridge::INIT_SCRIPT)
-                .title("Multi VS Code Panel")
+                .title("Code Project Manager")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(800.0, 500.0)
                 .build()?;

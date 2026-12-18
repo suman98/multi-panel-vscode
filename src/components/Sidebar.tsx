@@ -1,8 +1,16 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CSSProperties } from "react";
+import { createPortal } from "react-dom";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { CSSProperties, MutableRefObject } from "react";
 import type { Account, Project, ProjectStatus } from "../types";
 import { parentPath, relativeTime } from "../format";
-import { ProjectMenu } from "./ProjectMenu";
+import { useMinuteTick, useStableCallback, whenIdle } from "../hooks";
+import { CheckIcon, CloseIcon, MoreIcon, PlusIcon, SearchIcon, SortIcon, StarIcon } from "./icons";
+
+// The options popover (with its colour picker) is only needed once a ⋯ is
+// clicked. Split it out of the startup bundle, then warm the chunk while the
+// app is idle so the first click still opens instantly.
+const loadProjectMenu = () => import("./ProjectMenu");
+const ProjectMenu = lazy(() => loadProjectMenu().then((m) => ({ default: m.ProjectMenu })));
 
 interface SidebarProps {
   width: number;
@@ -29,13 +37,6 @@ interface SidebarProps {
   codeServerReady: boolean;
 }
 
-const statusColor: Record<ProjectStatus, string> = {
-  idle: "#6e6e6e",
-  starting: "#d9a940",
-  running: "#3fb950",
-  error: "#f14c4c",
-};
-
 const statusTitle: Record<ProjectStatus, string> = {
   idle: "Not started",
   starting: "Starting VS Code…",
@@ -53,11 +54,37 @@ interface Group {
 
 const isOpen = (s: ProjectStatus | undefined) => s === "running" || s === "starting";
 
+export type SortMode = "manual" | "recent" | "name";
+
+const SORT_LABELS: Record<SortMode, string> = {
+  manual: "Manual order",
+  recent: "Recently opened",
+  name: "Name",
+};
+
+/** Shown next to the icon so a non-manual sort is visible at a glance. */
+const SORT_SHORT: Record<SortMode, string> = { manual: "", recent: "Recent", name: "A–Z" };
+
+const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+
+/** Order a list for display. "manual" is the array order (what dragging
+    edits); the others are views over it and never touch the saved order.
+    Array.sort is stable, so ties — e.g. never-opened projects under
+    "recent" — keep their manual order. */
+function sortProjects(list: Project[], mode: SortMode): Project[] {
+  if (mode === "recent") {
+    return [...list].sort((a, b) => (b.last_opened ?? 0) - (a.last_opened ?? 0));
+  }
+  if (mode === "name") return [...list].sort((a, b) => byName.compare(a.name, b.name));
+  return list;
+}
+
 function buildGroups(
   projects: Project[],
   query: string,
   openOnly: boolean,
   statuses: Record<string, ProjectStatus>,
+  sort: SortMode,
 ): Group[] {
   const q = query.trim().toLowerCase();
   if (openOnly) {
@@ -66,22 +93,124 @@ function buildGroups(
         isOpen(statuses[p.id]) &&
         (!q || p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q)),
     );
-    return open.length ? [{ key: "results", label: "Open", items: open }] : [];
+    return open.length ? [{ key: "results", label: "Open", items: sortProjects(open, sort) }] : [];
   }
   if (q) {
     const matches = projects.filter(
       (p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q),
     );
-    return matches.length ? [{ key: "results", label: "Results", items: matches }] : [];
+    return matches.length
+      ? [{ key: "results", label: "Results", items: sortProjects(matches, sort) }]
+      : [];
   }
-  // Manual order — the array is the order. Favourites float to the top but
-  // keep their own manual order; nothing reorders on select.
+  // Favourites always keep their own hand-dragged order and float to the
+  // top; the chosen sort applies to the rest of the list.
   const favorites = projects.filter((p) => p.favorite);
-  const others = projects.filter((p) => !p.favorite);
+  const others = sortProjects(
+    projects.filter((p) => !p.favorite),
+    sort,
+  );
   const groups: Group[] = [];
   if (favorites.length) groups.push({ key: "fav", label: "Favourites", items: favorites });
   if (others.length) groups.push({ key: "other", label: "Projects", items: others });
   return groups;
+}
+
+function readSort(): SortMode {
+  try {
+    const v = localStorage.getItem("mvp.sort");
+    return v === "recent" || v === "name" ? v : "manual";
+  } catch {
+    return "manual";
+  }
+}
+
+/** Header control: pick how the (non-favourite) project list is ordered. */
+function SortMenu({ value, onChange }: { value: SortMode; onChange: (m: SortMode) => void }) {
+  // Where to draw the menu, or null when closed. It portals to <body> with
+  // fixed coordinates: inside the scrolling list (and the sidebar's paint
+  // containment) it would be clipped whenever the Projects heading sits low.
+  const [at, setAt] = useState<{ top: number; left: number } | null>(null);
+  const button = useRef<HTMLButtonElement | null>(null);
+  const menu = useRef<HTMLDivElement | null>(null);
+  const open = at !== null;
+
+  const toggle = () => {
+    if (open || !button.current) return setAt(null);
+    const r = button.current.getBoundingClientRect();
+    const width = 200;
+    const left = Math.max(8, Math.min(r.right - width, window.innerWidth - width - 8));
+    const below = r.bottom + 6;
+    // Flip above the button when the menu (~180px) wouldn't fit below.
+    const top = below + 180 > window.innerHeight - 8 ? Math.max(8, r.top - 6 - 180) : below;
+    setAt({ top, left });
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setAt(null);
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!menu.current?.contains(t) && !button.current?.contains(t)) close();
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    window.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    // The anchor moves with the list; a stranded menu is worse than a closed one.
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+
+  return (
+    <>
+      <button
+        ref={button}
+        className={"sort-btn" + (value !== "manual" ? " on" : "")}
+        onClick={toggle}
+        title={`Sort: ${SORT_LABELS[value]}`}
+        aria-label={`Sort projects (currently ${SORT_LABELS[value]})`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+      >
+        <SortIcon size={12} />
+        {value !== "manual" && <span className="sort-btn-label">{SORT_SHORT[value]}</span>}
+      </button>
+      {at &&
+        createPortal(
+        <div
+          className="sort-menu popover-enter"
+          role="menu"
+          ref={menu}
+          style={{ top: at.top, left: at.left }}
+        >
+          <div className="pm-section-label">Sort projects by</div>
+          {(Object.keys(SORT_LABELS) as SortMode[]).map((m) => (
+            <button
+              key={m}
+              className={"pm-item pm-check" + (value === m ? " on" : "")}
+              role="menuitemradio"
+              aria-checked={value === m}
+              onClick={() => {
+                onChange(m);
+                setAt(null);
+              }}
+            >
+              <span className="pm-tick">{value === m && <CheckIcon />}</span>
+              {SORT_LABELS[m]}
+            </button>
+          ))}
+          <p className="sort-note">Favourites always keep their own order.</p>
+        </div>,
+          document.body,
+        )}
+    </>
+  );
 }
 
 function GripIcon() {
@@ -165,7 +294,157 @@ interface DragState {
   frame: number | null;
 }
 
-export default function Sidebar({
+/** Move focus to a row from the keyboard. WebKit only paints :focus-visible
+    for script-moved focus if the *previous* focus came from the keyboard, so
+    arrowing out of a mouse-clicked search box showed no ring at all. Mark the
+    row explicitly instead, and clear the mark when focus leaves. */
+function focusRow(el: HTMLElement) {
+  el.dataset.kbd = "";
+  el.addEventListener("blur", () => delete el.dataset.kbd, { once: true });
+  el.focus({ focusVisible: true } as FocusOptions);
+}
+
+interface RowProps {
+  project: Project;
+  group: GroupKey;
+  status: ProjectStatus;
+  selected: boolean;
+  dragging: boolean;
+  dndIdle: boolean;
+  canDrag: boolean;
+  menuOpen: boolean;
+  /** minute tick — only here so "5m ago" re-renders as time passes */
+  now: number;
+  rowEls: MutableRefObject<Map<string, HTMLDivElement>>;
+  onSelect: (id: string) => void;
+  onClose: (id: string) => void;
+  onMenu: (id: string, anchor: HTMLElement) => void;
+  onHandlePointerDown: (e: React.PointerEvent<HTMLElement>, p: Project, group: GroupKey) => void;
+  onRowKeyDown: (e: React.KeyboardEvent<HTMLDivElement>, id: string) => void;
+}
+
+/** One project row. Memoised: typing in search, resizing the sidebar, or a
+    status change on some other project no longer re-renders every row. */
+const ProjectRow = memo(function ProjectRow({
+  project: p,
+  group,
+  status,
+  selected,
+  dragging,
+  dndIdle,
+  canDrag,
+  menuOpen,
+  rowEls,
+  onSelect,
+  onClose,
+  onMenu,
+  onHandlePointerDown,
+  onRowKeyDown,
+}: RowProps) {
+  const running = status === "running" || status === "starting";
+  const id = p.id;
+  // React 19 ref cleanup: register once per id instead of the detach/attach
+  // churn an inline ref callback causes on every render.
+  const ref = useCallback(
+    (el: HTMLDivElement | null) => {
+      if (!el) return;
+      const map = rowEls.current;
+      map.set(id, el);
+      return () => {
+        if (map.get(id) === el) map.delete(id);
+      };
+    },
+    [id, rowEls],
+  );
+
+  return (
+    <div
+      ref={ref}
+      className={
+        "project-item" +
+        (selected ? " project-item-selected" : "") +
+        (dragging ? " dragging" : "") +
+        (dndIdle ? " dnd-idle" : "")
+      }
+      style={p.color ? ({ "--proj-color": p.color } as CSSProperties) : undefined}
+      onClick={() => onSelect(id)}
+      onKeyDown={(e) => onRowKeyDown(e, id)}
+      role="button"
+      tabIndex={0}
+      aria-current={selected ? "true" : undefined}
+      aria-label={`${p.name}, ${statusTitle[status]}`}
+      title={p.path}
+      data-id={id}
+    >
+      <span
+        className={"drag-handle" + (canDrag ? "" : " off")}
+        aria-hidden="true"
+        onPointerDown={(e) => onHandlePointerDown(e, p, group)}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <GripIcon />
+      </span>
+      <span className="avatar" aria-hidden="true">
+        {p.icon ? (
+          <img className="avatar-img" src={p.icon} alt="" draggable={false} decoding="async" />
+        ) : (
+          p.name.slice(0, 1).toUpperCase()
+        )}
+        <span className={"status-dot " + status} title={statusTitle[status]} />
+      </span>
+      <div className="project-info">
+        <div className="project-name">
+          {p.favorite && (
+            <span className="fav-star" aria-label="Favourite">
+              <StarIcon size={10} filled />
+            </span>
+          )}
+          <span className="project-name-text">{p.name}</span>
+        </div>
+        <div className="project-path">{parentPath(p.path)}</div>
+      </div>
+
+      {running ? (
+        <span className="when-slot">
+          <span className={"when" + (status === "starting" ? " starting" : "")}>
+            {status === "starting" ? "starting" : "open"}
+          </span>
+          <button
+            className="close-proj"
+            onClick={(e) => {
+              e.stopPropagation();
+              onClose(id);
+            }}
+            title={`Close ${p.name}`}
+            aria-label={`Close ${p.name}`}
+          >
+            <CloseIcon size={10} />
+          </button>
+        </span>
+      ) : (
+        <span className="when-slot">
+          <span className="when idle">{p.last_opened ? relativeTime(p.last_opened) : ""}</span>
+        </span>
+      )}
+
+      <button
+        className={"row-menu" + (menuOpen ? " open" : "")}
+        onClick={(e) => {
+          e.stopPropagation();
+          onMenu(id, e.currentTarget);
+        }}
+        onPointerEnter={loadProjectMenu}
+        aria-label={`Options for ${p.name}`}
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+      >
+        <MoreIcon />
+      </button>
+    </div>
+  );
+});
+
+export default memo(function Sidebar({
   width,
   projects,
   selectedId,
@@ -191,9 +470,17 @@ export default function Sidebar({
   const [query, setQuery] = useState("");
   const [menu, setMenu] = useState<{ id: string; anchor: HTMLElement } | null>(null);
   const [openOnly, setOpenOnly] = useState(false);
+  const [sort, setSort] = useState<SortMode>(readSort);
+  useEffect(() => {
+    try {
+      localStorage.setItem("mvp.sort", sort);
+    } catch {
+      /* non-fatal */
+    }
+  }, [sort]);
   const groups = useMemo(
-    () => buildGroups(projects, query, openOnly, statuses),
-    [projects, query, openOnly, statuses],
+    () => buildGroups(projects, query, openOnly, statuses, sort),
+    [projects, query, openOnly, statuses, sort],
   );
   const menuProject = menu ? projects.find((p) => p.id === menu.id) ?? null : null;
   const canDrag = !query.trim() && !openOnly;
@@ -394,8 +681,45 @@ export default function Sidebar({
     };
   }, [finishDrag, schedule, startDrag]);
 
-  function onHandlePointerDown(e: React.PointerEvent<HTMLElement>, p: Project, group: GroupKey) {
-    if (!canDrag || e.button !== 0) return;
+  const now = useMinuteTick();
+  useEffect(() => whenIdle(() => void loadProjectMenu()), []);
+
+  const onMenu = useCallback((id: string, anchor: HTMLElement) => {
+    setMenu((m) => (m?.id === id ? null : { id, anchor }));
+  }, []);
+  const closeMenu = useCallback(() => setMenu(null), []);
+
+  /** Arrow keys walk the visible rows; Enter/Space opens the focused one. */
+  const onRowKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>, id: string) => {
+      if (e.target !== e.currentTarget) return; // keys inside row buttons
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        onSelect(id);
+        return;
+      }
+      if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== "Home" && e.key !== "End")
+        return;
+      const rows = Array.from(
+        listRef.current?.querySelectorAll<HTMLElement>(".project-item") ?? [],
+      );
+      const i = rows.indexOf(e.currentTarget);
+      const next =
+        e.key === "Home"
+          ? rows[0]
+          : e.key === "End"
+            ? rows[rows.length - 1]
+            : rows[i + (e.key === "ArrowDown" ? 1 : -1)];
+      if (next) {
+        e.preventDefault();
+        focusRow(next);
+      }
+    },
+    [onSelect],
+  );
+
+  const onHandlePointerDown = useStableCallback((e: React.PointerEvent<HTMLElement>, p: Project, group: GroupKey) => {
+    if (!canDrag || (group !== "fav" && sort !== "manual") || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     const handle = e.currentTarget;
@@ -417,12 +741,12 @@ export default function Sidebar({
       clientY: e.clientY,
       frame: null,
     };
-  }
+  });
 
   return (
     <aside className="sidebar" style={{ width }}>
       <div className="sidebar-header">
-        <span className="sidebar-title">Projects</span>
+        <h1 className="sidebar-title">Projects</h1>
         <div className="sidebar-actions">
           <button
             className={"hdr-btn hdr-toggle" + (openOnly ? " active" : "")}
@@ -447,8 +771,13 @@ export default function Sidebar({
           >
             <CloseAllIcon />
           </button>
-          <button className="add-btn" onClick={onAdd} title="Add project folder">
-            +
+          <button
+            className="add-btn"
+            onClick={onAdd}
+            title="Add project folder"
+            aria-label="Add project folder"
+          >
+            <PlusIcon size={13} />
           </button>
         </div>
       </div>
@@ -463,8 +792,13 @@ export default function Sidebar({
 
       {projects.length > 0 && (
         <div className="searchwrap">
+          <span className="search-icon">
+            <SearchIcon />
+          </span>
           <input
             className="search"
+            type="search"
+            aria-label="Search projects"
             placeholder="Search projects…"
             // WKWebView hangs macOS text services (autocorrect, inline
             // predictions) off a focused input; while a suggestion is pending,
@@ -477,10 +811,23 @@ export default function Sidebar({
             {...{ writingsuggestions: "false" }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape" && query) {
+                e.preventDefault();
+                setQuery("");
+              } else if (e.key === "ArrowDown") {
+                // Hop straight from the search box into the results.
+                const first = listRef.current?.querySelector<HTMLElement>(".project-item");
+                if (first) {
+                  e.preventDefault();
+                  focusRow(first);
+                }
+              }
+            }}
           />
           {query && (
-            <button className="clear-btn" onClick={() => setQuery("")} aria-label="Clear">
-              ✕
+            <button className="clear-btn" onClick={() => setQuery("")} aria-label="Clear search">
+              <CloseIcon size={10} />
             </button>
           )}
         </div>
@@ -488,7 +835,13 @@ export default function Sidebar({
 
       <div className="project-list" ref={listRef}>
         {projects.length === 0 && (
-          <div className="empty-sidebar">No projects yet. Click + to add one.</div>
+          <div className="empty-sidebar">
+            <p>No projects yet.</p>
+            <button className="btn btn-quiet" onClick={onAdd}>
+              <PlusIcon size={12} />
+              Add a folder
+            </button>
+          </div>
         )}
         {projects.length > 0 && groups.length === 0 && (
           <div className="empty-sidebar">
@@ -499,101 +852,48 @@ export default function Sidebar({
         )}
 
         {groups.map((group) => (
-          <section key={group.key}>
-            <h3 className="group-label">{group.label}</h3>
-            {group.items.map((p) => {
-              const status = statuses[p.id] ?? "idle";
-              const running = status === "running" || status === "starting";
-              return (
-                <div
-                  key={p.id}
-                  ref={(el) => {
-                    if (el) rowEls.current.set(p.id, el);
-                    else rowEls.current.delete(p.id);
-                  }}
-                  className={
-                    "project-item" +
-                    (p.id === selectedId ? " project-item-selected" : "") +
-                    (dragId === p.id ? " dragging" : "") +
-                    (dragId && dragId !== p.id ? " dnd-idle" : "")
-                  }
-                  style={p.color ? ({ "--proj-color": p.color } as CSSProperties) : undefined}
-                  onClick={() => onSelect(p.id)}
-                  title={p.path}
-                >
-                  <span
-                    className={"drag-handle" + (canDrag ? "" : " off")}
-                    role="button"
-                    aria-label="Reorder project"
-                    onPointerDown={(e) => onHandlePointerDown(e, p, group.key)}
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    <GripIcon />
-                  </span>
-                  <span className="avatar" aria-hidden="true">
-                    {p.icon ? (
-                      <img className="avatar-img" src={p.icon} alt="" draggable={false} />
-                    ) : (
-                      p.name.slice(0, 1).toUpperCase()
-                    )}
-                    <span
-                      className="status-dot"
-                      style={{ background: statusColor[status] }}
-                      title={statusTitle[status]}
-                    />
-                  </span>
-                  <div className="project-info">
-                    <div className="project-name">
-                      {p.favorite && <span className="fav-star">★</span>}
-                      {p.name}
-                    </div>
-                    <div className="project-path">{parentPath(p.path)}</div>
-                  </div>
-
-                  {running ? (
-                    <span className="when-slot">
-                      <span className="when">{status === "starting" ? "starting…" : "open"}</span>
-                      <button
-                        className="close-proj"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onClose(p.id);
-                        }}
-                        title={`Close ${p.name}`}
-                        aria-label={`Close ${p.name}`}
-                      >
-                        ✕
-                      </button>
-                    </span>
-                  ) : (
-                    <span className="when-slot">
-                      <span className="when idle">{p.last_opened ? relativeTime(p.last_opened) : ""}</span>
-                    </span>
-                  )}
-
-                  <button
-                    className={"row-menu" + (menu?.id === p.id ? " open" : "")}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      const anchor = e.currentTarget;
-                      setMenu((m) => (m?.id === p.id ? null : { id: p.id, anchor }));
-                    }}
-                    aria-label="Project options"
-                  >
-                    ⋯
-                  </button>
-                </div>
-              );
-            })}
+          <section key={group.key} aria-label={group.label}>
+            <div className="group-head">
+              <h2 className="group-label">
+                {group.label}
+                <span className="group-count">{group.items.length}</span>
+              </h2>
+              {/* The sort applies to this list, so its control sits on it. */}
+              {group.key !== "fav" && <SortMenu value={sort} onChange={setSort} />}
+            </div>
+            {group.items.map((p) => (
+              <ProjectRow
+                key={p.id}
+                project={p}
+                group={group.key}
+                status={statuses[p.id] ?? "idle"}
+                selected={p.id === selectedId}
+                dragging={dragId === p.id}
+                dndIdle={!!dragId && dragId !== p.id}
+                // Dragging edits the manual order, so it's only offered where
+                // that order is what's on screen: favourites always, the rest
+                // only while sorted manually.
+                canDrag={canDrag && (group.key === "fav" || sort === "manual")}
+                menuOpen={menu?.id === p.id}
+                now={now}
+                rowEls={rowEls}
+                onSelect={onSelect}
+                onClose={onClose}
+                onMenu={onMenu}
+                onHandlePointerDown={onHandlePointerDown}
+                onRowKeyDown={onRowKeyDown}
+              />
+            ))}
           </section>
         ))}
       </div>
 
       {menu && menuProject && (
+        <Suspense fallback={null}>
         <ProjectMenu
           project={menuProject}
           anchor={menu.anchor}
-          onClose={() => setMenu(null)}
+          onClose={closeMenu}
           onToggleFavorite={() => {
             setMenu(null);
             onToggleFavorite(menuProject.id);
@@ -629,7 +929,8 @@ export default function Sidebar({
             onManageAccounts();
           }}
         />
+        </Suspense>
       )}
     </aside>
   );
-}
+});

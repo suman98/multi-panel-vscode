@@ -29,7 +29,7 @@ const THEME_FILE: &str = "mvp-theme.json";
 
 const PACKAGE_JSON: &str = r#"{
   "name": "vscode-bridge",
-  "displayName": "Multi VS Code Panel Bridge",
+  "displayName": "Code Project Manager Bridge",
   "description": "Reveals the terminal, toggles the sidebar, and syncs the colour theme on command from the host app.",
   "publisher": "multivscodepanel",
   "version": "1.3.0",

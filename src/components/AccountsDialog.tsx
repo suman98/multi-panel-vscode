@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   addAccount,
@@ -8,6 +8,7 @@ import {
   removeAccount,
 } from "../api";
 import type { Account } from "../types";
+import { CloseIcon } from "./icons";
 
 interface Props {
   accounts: Account[];
@@ -23,6 +24,34 @@ export function AccountsDialog({ accounts, onChange, onClose }: Props) {
   const [found, setFound] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+
+  // Move focus into the dialog, and hand it back to whatever opened it.
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    dialogRef.current?.querySelector<HTMLElement>("input, button:not(.modal-close)")?.focus();
+    return () => previous?.focus?.();
+  }, []);
+
+  /** Keep Tab inside the dialog while it's open. */
+  function trapTab(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "Tab") return;
+    const items = Array.from(
+      dialogRef.current?.querySelectorAll<HTMLElement>(
+        "button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex='-1'])",
+      ) ?? [],
+    );
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
 
   useEffect(() => {
     discoverShellAccounts()
@@ -69,13 +98,16 @@ export function AccountsDialog({ accounts, onChange, onClose }: Props) {
       <div
         className="modal"
         role="dialog"
-        aria-label="Claude accounts"
+        aria-modal="true"
+        aria-labelledby="accounts-title"
+        ref={dialogRef}
+        onKeyDown={trapTab}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <header className="modal-head">
-          <h2>Claude accounts</h2>
-          <button className="icon-btn" onClick={onClose} title="Close">
-            ✕
+          <h2 id="accounts-title">Claude accounts</h2>
+          <button className="icon-btn modal-close" onClick={onClose} title="Close" aria-label="Close">
+            <CloseIcon />
           </button>
         </header>
 
@@ -130,6 +162,7 @@ export function AccountsDialog({ accounts, onChange, onClose }: Props) {
           <div className="modal-section-label">Add a token</div>
           <input
             className="acct-input"
+            aria-label="Account name"
             placeholder="Name (optional)"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
@@ -137,6 +170,7 @@ export function AccountsDialog({ accounts, onChange, onClose }: Props) {
           <input
             className="acct-input"
             type="password"
+            aria-label="OAuth token"
             placeholder="CLAUDE_CODE_OAUTH_TOKEN (sk-ant-…)"
             value={token}
             onChange={(e) => setToken(e.target.value)}
@@ -148,7 +182,11 @@ export function AccountsDialog({ accounts, onChange, onClose }: Props) {
           </button>
         </form>
 
-        {error && <p className="modal-error">{error}</p>}
+        {error && (
+          <p className="modal-error" role="alert">
+            {error}
+          </p>
+        )}
       </div>
     </div>,
     document.body,

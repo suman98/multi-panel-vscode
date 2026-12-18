@@ -8,6 +8,18 @@ const host = process.env.TAURI_DEV_HOST;
 export default defineConfig(() => ({
   plugins: [react()],
 
+  build: {
+    // The UI only ever runs in the system webview — WKWebView on macOS,
+    // WebView2 (Chromium) on Windows — so target those engines directly
+    // instead of Vite's broad default and skip down-levelling we never need.
+    target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome111" : "safari16",
+    cssTarget: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome111" : "safari16",
+    // Loaded from disk, never over a network: source maps and gzip reports
+    // only slow the build down.
+    sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    reportCompressedSize: false,
+  },
+
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //
   // 1. prevent Vite from obscuring rust errors

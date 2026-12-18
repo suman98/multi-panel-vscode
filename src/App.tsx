@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Sidebar from "./components/Sidebar";
-import { AccountsDialog } from "./components/AccountsDialog";
 import ProjectPanel from "./components/ProjectPanel";
 import { Resizer } from "./components/Resizer";
+import { CloseIcon } from "./components/icons";
+import { useStableCallback } from "./hooks";
 import {
   checkCodeServer,
   confirmDialog,
@@ -22,6 +23,12 @@ import {
 } from "./api";
 import type { Account, Project, ProjectStatus, Theme } from "./types";
 import "./App.css";
+
+// Opened a handful of times per session at most — keep it out of the startup
+// bundle and fetch it on first use.
+const AccountsDialog = lazy(() =>
+  import("./components/AccountsDialog").then((m) => ({ default: m.AccountsDialog })),
+);
 
 const SIDEBAR_MIN = 200;
 const SIDEBAR_MAX = 440;
@@ -65,19 +72,50 @@ function App() {
   const [resizing, setResizing] = useState(false);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [showAccounts, setShowAccounts] = useState(false);
+  const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const loaded = useRef(false);
 
   // A project counts as open once it has a port, or while it's still coming
   // up — "starting" instances have a spawned code-server worth stopping too.
-  const openIds = projects
-    .filter((p) => ports[p.id] !== undefined || statuses[p.id] === "starting")
-    .map((p) => p.id);
+  const openIds = useMemo(
+    () =>
+      projects
+        .filter((p) => ports[p.id] !== undefined || statuses[p.id] === "starting")
+        .map((p) => p.id),
+    [projects, ports, statuses],
+  );
   const openCount = openIds.length;
 
-  const showError = (msg: string) => {
+  const flashTimer = useRef<number | null>(null);
+  const showError = useCallback((msg: string) => {
     setFlash(msg);
-    window.setTimeout(() => setFlash((cur) => (cur === msg ? null : cur)), 4500);
-  };
+    if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    // Long enough to read a path-bearing error; dismissable sooner by hand.
+    flashTimer.current = window.setTimeout(() => setFlash(null), 6000);
+  }, []);
+  const dismissFlash = useCallback(() => {
+    if (flashTimer.current) window.clearTimeout(flashTimer.current);
+    setFlash(null);
+  }, []);
+
+  // The sidebar's max width depends on the window; track it (one update per
+  // frame at most) instead of reading window.innerWidth during render, which
+  // went stale the moment the window was resized.
+  useEffect(() => {
+    let frame = 0;
+    const onResize = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        setViewportWidth(window.innerWidth);
+      });
+    };
+    window.addEventListener("resize", onResize);
+    return () => {
+      window.removeEventListener("resize", onResize);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, []);
 
   // Load persisted projects + verify code-server is installed, once on mount.
   useEffect(() => {
@@ -162,7 +200,7 @@ function App() {
     return () => window.removeEventListener("message", onPopup);
   }, [ports, projects]);
 
-  async function launch(project: Project) {
+  const launch = useStableCallback(async (project: Project) => {
     setStatuses((s) => ({ ...s, [project.id]: "starting" }));
     setErrors((e) => {
       const next = { ...e };
@@ -177,12 +215,12 @@ function App() {
       setStatuses((s) => ({ ...s, [project.id]: "error" }));
       setErrors((e) => ({ ...e, [project.id]: String(err) }));
     }
-  }
+  });
 
   // `project` can be passed directly for a project that isn't in `projects`
   // state yet (React hasn't re-rendered after setProjects); looking it up by
   // id here would silently find nothing and skip launch() forever.
-  function selectProject(id: string, project?: Project) {
+  const selectProject = useStableCallback((id: string, project?: Project) => {
     setSelectedId(id);
     const target = project ?? projects.find((p) => p.id === id);
     if (!target) return;
@@ -192,9 +230,9 @@ function App() {
     if (!ports[id] && statuses[id] !== "starting") {
       launch(target);
     }
-  }
+  });
 
-  async function addProject() {
+  const addProject = useStableCallback(async () => {
     const path = await pickFolder();
     if (!path) return;
     const existing = projects.find((p) => p.path === path);
@@ -212,12 +250,12 @@ function App() {
     };
     setProjects((prev) => [...prev, project]);
     selectProject(project.id, project);
-  }
+  });
 
   /** Assign a project to an account. The token is read when code-server is
       spawned, so a project that's already running has to be restarted for the
       switch to mean anything. */
-  async function setProjectAccount(id: string, accountId: string | null) {
+  const setProjectAccount = useStableCallback(async (id: string, accountId: string | null) => {
     const project = projects.find((p) => p.id === id);
     if (!project || (project.account_id ?? null) === accountId) return;
 
@@ -236,9 +274,9 @@ function App() {
     } catch (e) {
       showError(`Could not restart ${project.name} on the new account: ${e}`);
     }
-  }
+  });
 
-  async function removeProject(id: string) {
+  const removeProject = useStableCallback(async (id: string) => {
     const project = projects.find((p) => p.id === id);
     const label = project ? project.name : "this project";
     const ok = await confirmDialog(`This stops its VS Code instance.`, `Remove "${label}"?`);
@@ -262,10 +300,10 @@ function App() {
       return next;
     });
     setSelectedId((current) => (current === id ? null : current));
-  }
+  });
 
   /** Tear down every running VS Code at once, keeping the projects themselves. */
-  async function closeAllProjects() {
+  const closeAllProjects = useStableCallback(async () => {
     const ids = openIds;
     if (ids.length === 0) return;
     const ok = await confirmDialog(
@@ -291,10 +329,10 @@ function App() {
 
     const failed = ids.length - stopped.length;
     if (failed > 0) showError(`Could not close ${failed} project${failed === 1 ? "" : "s"}.`);
-  }
+  });
 
   /** Tear down a project's VS Code without forgetting the project itself. */
-  async function closeProject(id: string) {
+  const closeProject = useStableCallback(async (id: string) => {
     try {
       await stopProject(id);
     } catch (e) {
@@ -306,9 +344,9 @@ function App() {
       return next;
     });
     setStatuses((s) => ({ ...s, [id]: "idle" }));
-  }
+  });
 
-  function toggleFavorite(id: string) {
+  const toggleFavorite = useStableCallback((id: string) => {
     setProjects((prev) => {
       const idx = prev.findIndex((p) => p.id === id);
       if (idx === -1) return prev;
@@ -323,26 +361,26 @@ function App() {
       next.splice(favoritesBoundary(next), 0, proj);
       return next;
     });
-  }
+  });
 
-  function reorderProjects(order: string[]) {
+  const reorderProjects = useStableCallback((order: string[]) => {
     setProjects((prev) => {
       const rank = new Map(order.map((id, i) => [id, i]));
       return [...prev].sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9));
     });
-  }
+  });
 
-  function renameProject(id: string, name: string) {
+  const renameProject = useStableCallback((id: string, name: string) => {
     setProjects((prev) =>
       prev.map((p) => (p.id === id ? { ...p, name: name || nameFromPath(p.path) } : p)),
     );
-  }
+  });
 
-  function setColor(id: string, color: string | null) {
+  const setColor = useStableCallback((id: string, color: string | null) => {
     setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, color } : p)));
-  }
+  });
 
-  async function uploadIcon(id: string) {
+  const uploadIcon = useStableCallback(async (id: string) => {
     const src = await pickImage();
     if (!src) return;
     try {
@@ -351,27 +389,27 @@ function App() {
     } catch (e) {
       showError(String(e));
     }
-  }
+  });
 
-  function clearIcon(id: string) {
+  const clearIcon = useStableCallback((id: string) => {
     setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, icon: null } : p)));
-  }
+  });
 
-  function showTerminal(path: string) {
+  const showTerminal = useStableCallback((path: string) => {
     revealTerminal(path).catch((e) => showError(String(e)));
-  }
+  });
 
-  function toggleSidebarFor(id: string, path: string) {
+  const toggleSidebarFor = useStableCallback((id: string, path: string) => {
     setVscodeSidebarOpen((s) => ({ ...s, [id]: !(s[id] ?? true) }));
     toggleVscodeSidebar(path).catch((e) => showError(String(e)));
-  }
+  });
 
-  function retry(id: string) {
+  const retry = useStableCallback((id: string) => {
     const project = projects.find((p) => p.id === id);
     if (project) launch(project);
-  }
+  });
 
-  async function handleOpenInVscode(id: string) {
+  const handleOpenInVscode = useStableCallback(async (id: string) => {
     const project = projects.find((p) => p.id === id);
     if (!project) return;
     try {
@@ -379,16 +417,25 @@ function App() {
     } catch (e) {
       showError(String(e));
     }
-  }
+  });
 
-  const sidebarMax = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, window.innerWidth - 380));
+  const openAccounts = useCallback(() => setShowAccounts(true), []);
+  const closeAccounts = useCallback(() => setShowAccounts(false), []);
+  const toggleAppSidebar = useCallback(() => setShowSidebar((v) => !v), []);
+  const toggleTheme = useCallback(() => setTheme((t) => (t === "dark" ? "light" : "dark")), []);
+  const onResizeStart = useCallback(() => setResizing(true), []);
+  const onResizeEnd = useCallback(() => setResizing(false), []);
+
+  const sidebarMax = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, viewportWidth - 380));
+  // A narrower window can leave a remembered width past the new maximum.
+  const effectiveSidebarWidth = Math.min(sidebarWidth, sidebarMax);
 
   return (
     <div className="app">
       {showSidebar && (
         <>
           <Sidebar
-            width={sidebarWidth}
+            width={effectiveSidebarWidth}
             projects={projects}
             selectedId={selectedId}
             statuses={statuses}
@@ -407,20 +454,27 @@ function App() {
             onOpenInVscode={handleOpenInVscode}
             accounts={accounts}
             onAccount={setProjectAccount}
-            onManageAccounts={() => setShowAccounts(true)}
+            onManageAccounts={openAccounts}
             codeServerReady={codeServerReady}
           />
           <Resizer
-            width={sidebarWidth}
+            width={effectiveSidebarWidth}
             min={SIDEBAR_MIN}
             max={sidebarMax}
             onResize={setSidebarWidth}
-            onDragStart={() => setResizing(true)}
-            onDragEnd={() => setResizing(false)}
+            onDragStart={onResizeStart}
+            onDragEnd={onResizeEnd}
           />
         </>
       )}
-      {flash && <div className="notice error">{flash}</div>}
+      {flash && (
+        <div className="notice error" role="alert" key={flash}>
+          <span className="notice-text">{flash}</span>
+          <button className="notice-close" onClick={dismissFlash} aria-label="Dismiss">
+            <CloseIcon size={11} />
+          </button>
+        </div>
+      )}
       <ProjectPanel
         projects={projects}
         selectedId={selectedId}
@@ -432,21 +486,19 @@ function App() {
         vscodeSidebarOpen={vscodeSidebarOpen}
         onToggleVscodeSidebar={toggleSidebarFor}
         showSidebar={showSidebar}
-        onToggleSidebar={() => setShowSidebar((v) => !v)}
+        onToggleSidebar={toggleAppSidebar}
         onAdd={addProject}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        onToggleTheme={toggleTheme}
         accounts={accounts}
         onAccount={setProjectAccount}
-        onManageAccounts={() => setShowAccounts(true)}
+        onManageAccounts={openAccounts}
       />
       {resizing && <div className="resize-shield" />}
       {showAccounts && (
-        <AccountsDialog
-          accounts={accounts}
-          onChange={setAccounts}
-          onClose={() => setShowAccounts(false)}
-        />
+        <Suspense fallback={null}>
+          <AccountsDialog accounts={accounts} onChange={setAccounts} onClose={closeAccounts} />
+        </Suspense>
       )}
     </div>
   );

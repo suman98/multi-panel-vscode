@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import type { CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import type { Account, Project } from "../types";
+import { CheckIcon, NoColorIcon, PlusIcon, StarIcon } from "./icons";
 
 export const PROJECT_COLORS = [
   "#0e639c",
@@ -374,12 +375,12 @@ export function ProjectMenu({
     };
   }, [anchor, onClose]);
 
-  
-
   return createPortal(
     <div
-      className="proj-menu"
+      className={"proj-menu popover-enter " + pos.side}
       ref={ref}
+      role="menu"
+      aria-label={`${project.name} options`}
       style={{ top: pos.top, left: pos.left, maxHeight: pos.maxHeight || undefined }}
     >
       <div className="pm-head">
@@ -397,11 +398,11 @@ export function ProjectMenu({
       </div>
 
       <button className="pm-item" onClick={onOpenInVscode}>
-       Open in new Editor
+        Open in VS Code app
       </button>
 
       <button className="pm-item" onClick={copyPath} title={project.path}>
-        {pathCopied ? "Copied!" : "Copy Path"}
+        {pathCopied ? "Copied" : "Copy path"}
       </button>
 
       {renaming ? (
@@ -426,7 +427,7 @@ export function ProjectMenu({
             title="Save name"
             aria-label="Save name"
           >
-            ✓
+            <CheckIcon />
           </button>
         </div>
       ) : (
@@ -437,7 +438,7 @@ export function ProjectMenu({
 
       <button className="pm-item" onClick={onToggleFavorite}>
         <span className={"pm-star" + (project.favorite ? " on" : "")}>
-          {project.favorite ? "★" : "☆"}
+          <StarIcon size={12} filled={!!project.favorite} />
         </span>
         {project.favorite ? "Remove from Favourites" : "Add to Favourites"}
       </button>
@@ -452,6 +453,7 @@ export function ProjectMenu({
             style={{ background: c }}
             onClick={() => onColor(c)}
             aria-label={`Colour ${c}`}
+            aria-pressed={project.color === c}
           />
         ))}
         <button
@@ -460,7 +462,7 @@ export function ProjectMenu({
           title="No colour"
           aria-label="No colour"
         >
-          ⊘
+          <NoColorIcon />
         </button>
         <button
           className={"pm-swatch pm-custom" + (custom ? " on" : "")}
@@ -470,7 +472,7 @@ export function ProjectMenu({
           aria-label="Custom colour"
           aria-expanded={customOpen}
         >
-          {custom ? "" : "+"}
+          {custom ? null : <PlusIcon size={11} />}
         </button>
       </div>
 
@@ -527,7 +529,7 @@ export function ProjectMenu({
         className={"pm-item pm-check" + (!project.account_id ? " on" : "")}
         onClick={() => onAccount(null)}
       >
-        <span className="pm-tick">{!project.account_id ? "✓" : ""}</span>
+        <span className="pm-tick">{!project.account_id && <CheckIcon />}</span>
         Default (logged-in account)
       </button>
       {accounts.map((a) => (
@@ -537,11 +539,12 @@ export function ProjectMenu({
           onClick={() => onAccount(a.id)}
           title={a.hint}
         >
-          <span className="pm-tick">{project.account_id === a.id ? "✓" : ""}</span>
+          <span className="pm-tick">{project.account_id === a.id && <CheckIcon />}</span>
           {a.label}
         </button>
       ))}
-      <button className="pm-item" onClick={onManageAccounts}>
+      <button className="pm-item pm-check" onClick={onManageAccounts}>
+        <span className="pm-tick" />
         Manage accounts…
       </button>
 

@@ -1,4 +1,6 @@
-# Multi VS Code Panel
+# Code Project Manager
+
+<img src="src-tauri/icons/icon.png" alt="Code Project Manager icon" width="128" />
 
 macOS app (Tauri + React) that manages multiple project folders, each backed
 by a real VS Code instance embedded directly in the window.
