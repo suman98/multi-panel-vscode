@@ -16,6 +16,7 @@
 // in any project lands in the shared file and every other project sees it.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Entries under `<user-data-dir>/User` that hold user preferences rather
 /// than per-instance state. `snippets` is a directory, the rest are files.
@@ -165,6 +166,106 @@ fn link_entry(data_dir: &Path, shared: &Path, user_dir: &Path, id: &str, name: &
     }
 }
 
+/// Held by whoever is writing the shared settings.json — this app, or the
+/// bridge extension inside any running VS Code (see vscode_bridge.rs, which
+/// resolves the same file). Sits next to the command file, in the code-server
+/// data dir.
+const LOCK_FILE: &str = "mvp-settings.lock";
+/// A holder that died mid-write never releases; past this it's abandoned.
+const LOCK_STALE: Duration = Duration::from_secs(10);
+
+struct SettingsLock(PathBuf);
+
+impl SettingsLock {
+    fn acquire(data_dir: &Path, wait: Duration) -> Option<Self> {
+        let path = data_dir.join(LOCK_FILE);
+        let deadline = Instant::now() + wait;
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Some(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(_) => return None,
+            }
+            let stale = path
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > LOCK_STALE);
+            if stale {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for SettingsLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// VS Code writes settings.json in place (it's a symlink), so two instances
+/// writing at once leave one complete document followed by the tail of the
+/// other. VS Code then refuses every settings write — "fix the errors in your
+/// settings first" — so nothing, the theme sync included, can change a setting
+/// again. Returns the intact leading document when `text` is in that state.
+fn torn_prefix(text: &str) -> Option<&str> {
+    if serde_json::from_str::<serde_json::Value>(text).is_ok() {
+        return None;
+    }
+    let mut stream = serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>();
+    // Anything that isn't a clean object up front (comments, a half-written
+    // file) is either valid JSONC or not ours to guess at.
+    if !matches!(stream.next(), Some(Ok(serde_json::Value::Object(_)))) {
+        return None;
+    }
+    let end = stream.byte_offset();
+    let rest = text[end..].trim_start();
+    // A trailing comment is JSONC VS Code accepts, not damage.
+    if rest.is_empty() || rest.starts_with("//") || rest.starts_with("/*") {
+        return None;
+    }
+    Some(&text[..end])
+}
+
+/// Cut a torn shared settings.json back to its intact leading document, so
+/// VS Code will write to it again. The damaged copy is kept alongside it as
+/// `settings.json.torn`. Cheap when the file is fine — it's only read.
+pub fn repair_torn_settings(data_dir: &Path) {
+    let file = shared_dir(data_dir).join("settings.json");
+    match std::fs::read_to_string(&file) {
+        Ok(text) if torn_prefix(&text).is_some() => {}
+        _ => return,
+    }
+    // Callers run on the app's main thread; don't stall it for long.
+    let Some(_lock) = SettingsLock::acquire(data_dir, Duration::from_secs(2)) else {
+        return;
+    };
+    // Re-read under the lock: a writer may have fixed or changed it meanwhile.
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return;
+    };
+    let Some(intact) = torn_prefix(&text) else {
+        return;
+    };
+    let _ = std::fs::write(file.with_extension("json.torn"), &text);
+    // Replaced, not rewritten in place, so a VS Code reading it mid-write
+    // never sees an empty file. The per-project symlinks name the path, so
+    // they follow.
+    let tmp = file.with_extension("json.mvp.tmp");
+    if std::fs::write(&tmp, format!("{intact}\n")).is_ok() && std::fs::rename(&tmp, &file).is_ok() {
+        eprintln!("[multi-vscode-panel] repaired torn {}", file.display());
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 /// Point one project's `User` preferences at the shared copy. Called before
 /// the project's code-server is spawned, since it reads these at startup.
 pub fn ensure_shared(data_dir: &Path, user_data_dir: &Path, id: &str) {
@@ -179,6 +280,7 @@ pub fn ensure_shared(data_dir: &Path, user_data_dir: &Path, id: &str) {
             let _ = std::fs::write(path, default);
         }
     }
+    repair_torn_settings(data_dir);
 
     let user_dir = user_data_dir.join("User");
     if std::fs::create_dir_all(&user_dir).is_err() {
@@ -298,6 +400,69 @@ mod tests {
             std::fs::read_to_string(data.join("user-config-backup/p/settings.json")).unwrap(),
             r#"{"editor.fontSize":13}"#
         );
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // Two VS Codes writing the shared file at once: a short document over the
+    // tail of a longer one. Cut back to the intact document, keep the damage.
+    #[test]
+    fn repairs_torn_settings_and_keeps_the_damaged_copy() {
+        let data = tmp("torn");
+        let file = shared_dir(&data).join("settings.json");
+        let torn = "{\n  \"workbench.colorTheme\": \"Default Light Modern\"\n}\neditor.background\": \"#EBF6FF\"\n  }\n}\n";
+        write(&file, torn);
+
+        repair_torn_settings(&data);
+
+        let fixed: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(fixed["workbench.colorTheme"], "Default Light Modern");
+        assert_eq!(std::fs::read_to_string(shared_dir(&data).join("settings.json.torn")).unwrap(), torn);
+        // The lock is released and no temp file is left behind.
+        assert!(!data.join(LOCK_FILE).exists());
+        assert!(!shared_dir(&data).join("settings.json.mvp.tmp").exists());
+
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    // Valid JSON, JSONC with comments, and a half-written file are all left
+    // exactly as they are.
+    #[test]
+    fn leaves_untorn_settings_alone() {
+        for (i, text) in [
+            "{\"a\":1}\n",
+            "{\n  // mine\n  \"a\": 1,\n}\n",
+            "{\"a\":1}\n// trailing note\n",
+            "{\"a\":1, \"b\":",
+            "",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let data = tmp(&format!("intact{i}"));
+            let file = shared_dir(&data).join("settings.json");
+            write(&file, text);
+
+            repair_torn_settings(&data);
+
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "case {i} changed");
+            assert!(!shared_dir(&data).join("settings.json.torn").exists(), "case {i} backed up");
+            let _ = std::fs::remove_dir_all(&data);
+        }
+    }
+
+    // A live writer's lock is respected; one left by a crashed writer isn't.
+    #[test]
+    fn settings_lock_waits_for_holder_but_breaks_stale_ones() {
+        let data = tmp("lock");
+        let held = SettingsLock::acquire(&data, Duration::ZERO).unwrap();
+        assert!(SettingsLock::acquire(&data, Duration::from_millis(120)).is_none());
+        drop(held);
+        assert!(SettingsLock::acquire(&data, Duration::ZERO).is_some());
+
+        write(&data.join(LOCK_FILE), "1234");
+        filetime::set_file_mtime(data.join(LOCK_FILE), filetime::FileTime::from_unix_time(1_000, 0)).unwrap();
+        assert!(SettingsLock::acquire(&data, Duration::ZERO).is_some());
 
         let _ = std::fs::remove_dir_all(&data);
     }

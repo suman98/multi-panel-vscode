@@ -19,8 +19,8 @@ use tauri::AppHandle;
 static MANIFEST_LOCK: Mutex<()> = Mutex::new(());
 
 const HELPER_ID: &str = "multivscodepanel.vscode-bridge";
-const HELPER_VERSION: &str = "1.3.0";
-const HELPER_FOLDER: &str = "multivscodepanel.vscode-bridge-1.3.0";
+const HELPER_VERSION: &str = "1.4.0";
+const HELPER_FOLDER: &str = "multivscodepanel.vscode-bridge-1.4.0";
 const COMMAND_FILE: &str = "mvp-cmd.json";
 /// Persisted separately from the command file so a project started long after
 /// the last theme toggle still comes up matching, instead of always booting
@@ -32,7 +32,7 @@ const PACKAGE_JSON: &str = r#"{
   "displayName": "Code Project Manager Bridge",
   "description": "Reveals the terminal, toggles the sidebar, and syncs the colour theme on command from the host app.",
   "publisher": "multivscodepanel",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "engines": { "vscode": "^1.90.0" },
   "main": "./extension.js",
   "activationEvents": ["onStartupFinished"],
@@ -117,6 +117,40 @@ const LIGHT_CUSTOMIZATIONS = {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// settings.json is one file shared by every project (the host app symlinks
+// each user-data-dir's copy to it), and VS Code writes it in place. Two
+// instances writing at once leave one document followed by the tail of the
+// other — after which VS Code refuses every settings write until the file is
+// fixed by hand. This lock (shared with the host app, see shared_settings.rs)
+// keeps those writes strictly one at a time.
+const LOCK_FILE = path.resolve(__dirname, "..", "..", "mvp-settings.lock");
+// A writer that died mid-update never releases; past this it's abandoned.
+const LOCK_STALE_MS = 10000;
+const LOCK_WAIT_MS = 20000;
+
+// Resolves to a release function, or null if the lock stayed busy too long.
+async function lockSettings() {
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() < deadline) {
+    try {
+      fs.writeFileSync(LOCK_FILE, String(process.pid), { flag: "wx" });
+      return () => {
+        try {
+          fs.unlinkSync(LOCK_FILE);
+        } catch (_) {}
+      };
+    } catch (e) {
+      // No lock is possible here at all — don't let that stop the write.
+      if (!e || e.code !== "EEXIST") return () => {};
+    }
+    try {
+      if (Date.now() - fs.statSync(LOCK_FILE).mtimeMs > LOCK_STALE_MS) fs.unlinkSync(LOCK_FILE);
+    } catch (_) {}
+    await sleep(40 + Math.floor(Math.random() * 120));
+  }
+  return null;
+}
+
 function pendingKeys(map) {
   const cfg = vscode.workspace.getConfiguration();
   return Object.keys(map).filter((key) => {
@@ -131,32 +165,63 @@ function pendingKeys(map) {
   });
 }
 
-async function applySettings(map) {
-  if (pendingKeys(map).length === 0) return;
+function themeSettings(theme) {
+  const light = theme === "light";
+  return {
+    "workbench.colorTheme": THEMES[light ? "light" : "dark"],
+    "workbench.colorCustomizations": light ? LIGHT_CUSTOMIZATIONS : {},
+  };
+}
 
-  // settings.json is one file shared by every project (the host app symlinks
-  // each user-data-dir's copy to it), and a setTheme broadcast reaches every
-  // running project at once — so writing immediately would have them all
-  // rewrite the same keys simultaneously and risk tearing the file. Waking at
-  // a random moment lets one instance write first; the rest re-read and find
-  // nothing left to do. One that still disagrees writes anyway, so a project
-  // whose file watcher missed the external edit still catches up.
-  await sleep(Math.floor(Math.random() * 900));
+// The theme is read from the host's theme file rather than taken from the
+// command, and read again once the lock is held, so toggles that land in quick
+// succession can't be applied out of order — whichever write goes last always
+// carries the app's current theme.
+async function applyTheme() {
+  if (pendingKeys(themeSettings(readTheme())).length === 0) return;
 
-  const cfg = vscode.workspace.getConfiguration();
-  for (const key of pendingKeys(map)) {
-    try {
-      await cfg.update(key, map[key], vscode.ConfigurationTarget.Global);
-    } catch (_) {}
+  const release = await lockSettings();
+  if (!release) {
+    console.error("[mvp-bridge] settings lock stayed busy; theme not applied");
+    return;
+  }
+  try {
+    // A setTheme broadcast reaches every running project at once; by the time
+    // this one gets the lock, another may already have written the file and
+    // this window picked the change up. One whose file watcher missed it
+    // still disagrees here and writes anyway, so it catches up too.
+    const map = themeSettings(readTheme());
+    const cfg = vscode.workspace.getConfiguration();
+    for (const key of pendingKeys(map)) {
+      try {
+        await cfg.update(key, map[key], vscode.ConfigurationTarget.Global);
+      } catch (e) {
+        console.error(`[mvp-bridge] could not write ${key}:`, (e && e.message) || e);
+      }
+    }
+  } finally {
+    release();
   }
 }
 
-async function applyTheme(theme) {
-  const light = theme === "light";
-  await applySettings({
-    "workbench.colorTheme": THEMES[light ? "light" : "dark"],
-    "workbench.colorCustomizations": light ? LIGHT_CUSTOMIZATIONS : {},
+// One theme sync at a time per window: a toggle arriving mid-sync just asks
+// for one more pass, which picks up the latest theme.
+let syncing = null;
+let syncAgain = false;
+function syncTheme() {
+  if (syncing) {
+    syncAgain = true;
+    return syncing;
+  }
+  syncing = (async () => {
+    do {
+      syncAgain = false;
+      await applyTheme();
+    } while (syncAgain);
+  })().finally(() => {
+    syncing = null;
   });
+  return syncing;
 }
 
 function readTheme() {
@@ -194,7 +259,7 @@ function watchCommands(context) {
         vscode.commands.executeCommand("workbench.action.toggleSidebarVisibility");
       }
     } else if (msg.command === "setTheme") {
-      applyTheme(msg.theme === "light" ? "light" : "dark");
+      syncTheme();
     }
   };
   tick();
@@ -206,7 +271,9 @@ async function activate(context) {
   // Match whatever the app's theme already was before this window opened —
   // otherwise a project started well after the last toggle boots dark and
   // only catches up on the next one.
-  await applyTheme(readTheme());
+  // Not awaited: waiting on the settings lock shouldn't hold up activation or
+  // the command watcher.
+  syncTheme();
   watchCommands(context);
 }
 
@@ -378,6 +445,9 @@ pub fn set_vscode_theme(app: AppHandle, theme: String) -> Result<String, String>
         serde_json::to_string(&serde_json::json!({ "theme": theme })).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    // A torn settings.json makes VS Code reject every write the extensions
+    // are about to attempt, so the toggle would silently do nothing.
+    crate::shared_settings::repair_torn_settings(&data_dir);
     push_command(
         &data_dir,
         serde_json::json!({ "nonce": nonce(), "command": "setTheme", "theme": theme }),
