@@ -24,10 +24,14 @@ import {
 import type { Account, Project, ProjectStatus, Theme } from "./types";
 import "./App.css";
 
-// Opened a handful of times per session at most — keep it out of the startup
-// bundle and fetch it on first use.
+// Opened a handful of times per session at most — keep them out of the startup
+// bundle and fetch them on first use.
 const AccountsDialog = lazy(() =>
   import("./components/AccountsDialog").then((m) => ({ default: m.AccountsDialog })),
+);
+
+const ExtrasDialog = lazy(() =>
+  import("./components/ExtrasDialog").then((m) => ({ default: m.ExtrasDialog })),
 );
 
 const SIDEBAR_MIN = 200;
@@ -72,6 +76,7 @@ function App() {
   const [resizing, setResizing] = useState(false);
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [showAccounts, setShowAccounts] = useState(false);
+  const [showExtras, setShowExtras] = useState(false);
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
   const loaded = useRef(false);
 
@@ -421,6 +426,8 @@ function App() {
 
   const openAccounts = useCallback(() => setShowAccounts(true), []);
   const closeAccounts = useCallback(() => setShowAccounts(false), []);
+  const openExtras = useCallback(() => setShowExtras(true), []);
+  const closeExtras = useCallback(() => setShowExtras(false), []);
   const toggleAppSidebar = useCallback(() => setShowSidebar((v) => !v), []);
   const toggleTheme = useCallback(() => setTheme((t) => (t === "dark" ? "light" : "dark")), []);
   const onResizeStart = useCallback(() => setResizing(true), []);
@@ -455,6 +462,7 @@ function App() {
             accounts={accounts}
             onAccount={setProjectAccount}
             onManageAccounts={openAccounts}
+            onShowExtras={openExtras}
             codeServerReady={codeServerReady}
           />
           <Resizer
@@ -498,6 +506,11 @@ function App() {
       {showAccounts && (
         <Suspense fallback={null}>
           <AccountsDialog accounts={accounts} onChange={setAccounts} onClose={closeAccounts} />
+        </Suspense>
+      )}
+      {showExtras && (
+        <Suspense fallback={null}>
+          <ExtrasDialog onClose={closeExtras} />
         </Suspense>
       )}
     </div>

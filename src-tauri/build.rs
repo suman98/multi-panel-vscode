@@ -21,6 +21,12 @@ fn main() {
             "discover_shell_accounts",
             "adopt_shell_account",
             "open_external",
+            "list_shortcuts",
+            "save_shortcut",
+            "remove_shortcut",
+            "run_shortcut",
+            "set_shortcut_recording",
+            "request_accessibility",
         ])),
     )
     .expect("failed to run tauri build script")

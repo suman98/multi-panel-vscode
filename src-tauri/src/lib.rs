@@ -1,6 +1,7 @@
 mod accounts;
 mod popup_bridge;
 mod shared_settings;
+mod shortcuts;
 mod vscode_bridge;
 
 use std::collections::HashMap;
@@ -424,7 +425,8 @@ fn adopt_shell_account(
 pub fn run() {
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
     // A bundled build normally serves the UI from the `tauri://localhost`
     // custom scheme. WebKit won't run VS Code's webviews — the panels
@@ -439,6 +441,7 @@ pub fn run() {
 
     builder
         .manage(ServerRegistry::default())
+        .manage(shortcuts::Shortcuts::default())
         .invoke_handler(tauri::generate_handler![
             check_code_server,
             start_project,
@@ -456,6 +459,12 @@ pub fn run() {
             discover_shell_accounts,
             adopt_shell_account,
             popup_bridge::open_external,
+            shortcuts::list_shortcuts,
+            shortcuts::save_shortcut,
+            shortcuts::remove_shortcut,
+            shortcuts::run_shortcut,
+            shortcuts::set_shortcut_recording,
+            shortcuts::request_accessibility,
         ])
         .setup(move |app| {
             // The window is built here rather than in tauri.conf.json because
@@ -480,6 +489,7 @@ pub fn run() {
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(800.0, 500.0)
                 .build()?;
+            shortcuts::init(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!())

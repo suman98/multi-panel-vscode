@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { confirm, open } from "@tauri-apps/plugin-dialog";
-import type { Account, Project } from "./types";
+import type { Account, Project, Shortcut, Trigger } from "./types";
 
 /** Resolves the code-server binary path, or throws with install instructions. */
 export function checkCodeServer(): Promise<string> {
@@ -109,4 +110,48 @@ export function adoptShellAccount(label: string, name: string): Promise<Account[
 /** Hands a URL to the system's default browser. */
 export function openExternal(url: string): Promise<void> {
   return invoke<void>("open_external", { url });
+}
+
+export function listShortcuts(): Promise<Shortcut[]> {
+  return invoke<Shortcut[]>("list_shortcuts");
+}
+
+/** Adds a shortcut, or replaces the one with `id`. Returns the new list. */
+export function saveShortcut(
+  id: string | null,
+  name: string,
+  trigger: Trigger,
+  command: string,
+): Promise<Shortcut[]> {
+  return invoke<Shortcut[]>("save_shortcut", { id, name, trigger, command });
+}
+
+export function removeShortcut(id: string): Promise<Shortcut[]> {
+  return invoke<Shortcut[]>("remove_shortcut", { id });
+}
+
+/** Runs a shortcut's command right away; the outcome arrives as a change event. */
+export function runShortcut(id: string): Promise<void> {
+  return invoke<void>("run_shortcut", { id });
+}
+
+/** Suspends every shortcut while a new combination is being recorded. */
+export function setShortcutRecording(recording: boolean): Promise<void> {
+  return invoke<void>("set_shortcut_recording", { recording });
+}
+
+/** Fires with the whole list whenever a shortcut starts or finishes running. */
+export function onShortcutsChanged(fn: (shortcuts: Shortcut[]) => void): Promise<UnlistenFn> {
+  return listen<Shortcut[]>("shortcuts-changed", (e) => fn(e.payload));
+}
+
+/** Fires when a mouse combination is clicked while recording. */
+export function onShortcutRecorded(fn: (trigger: Trigger) => void): Promise<UnlistenFn> {
+  return listen<Trigger>("shortcut-recorded", (e) => fn(e.payload));
+}
+
+/** Opens the macOS Accessibility settings, which decide whether shortcut scripts
+    may control other apps. Resolves to true, opening nothing, if already allowed. */
+export function requestAccessibility(): Promise<boolean> {
+  return invoke<boolean>("request_accessibility");
 }

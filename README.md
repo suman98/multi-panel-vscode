@@ -93,6 +93,32 @@ itself is never sent to the frontend — it's read at spawn time and handed
 straight to the child process. The token is read only when a server starts, so
 changing a running project's account restarts that project's VS Code.
 
+## Shortcut Runner
+
+The bolt button next to the sidebar title opens **Extras**, home for features
+that aren't about one project. The first is Shortcut Runner: record a key or
+mouse combination (say Ctrl + Shift + Left arrow, or Ctrl + Shift + click), give
+it a bash command, and it runs whenever you press it, in any app.
+
+- **Detecting a shortcut needs no Accessibility permission.** Keyboard combinations use the
+  system hotkey API and mouse combinations use `NSEvent` monitors. macOS ties
+  Accessibility grants to the code signature, so an ad-hoc signed build would
+  lose one on every rebuild.
+- **A command may still need it.** Scripts that move windows or send keystrokes
+  through System Events are checked against this app's permission. When one is
+  blocked, the app opens the Accessibility page in System Settings by itself. An
+  ad-hoc signed build has to be allowed again after every rebuild.
+- **Keys are consumed, clicks are not.** The app in front never sees the key
+  press, but a click still reaches whatever is under the pointer. A Ctrl + click
+  combination will therefore also open that app's context menu.
+- **Shortcuts work only while the app is running.**
+- Commands run in `/bin/bash` from your home folder, with your login shell's
+  environment, so Homebrew tools are found. `PATH` changes made only in
+  `.zshrc` are not picked up; put them in `.zprofile`.
+- Shortcuts are saved to `shortcuts.json` in the app's data directory. The
+  output of each one's latest run is in `shortcut-logs/<id>.log` next to it.
+- Mouse combinations are macOS only.
+
 ## Why the app serves itself over http
 
 A bundled Tauri app normally loads its own UI from the `tauri://localhost`

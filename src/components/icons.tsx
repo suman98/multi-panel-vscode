@@ -136,3 +136,27 @@ export const AlertIcon =({ size = 20 }: P) => (
     <path d="M8 6.6v3M8 11.4v.01" />
   </Icon>
 );
+
+export const BoltIcon = ({ size }: P) => (
+  <Icon size={size}>
+    <path d="M9.2 1.8L3.4 9h3.9l-.6 5.2L12.6 7H8.6z" />
+  </Icon>
+);
+
+export const PlayIcon = ({ size }: P) => (
+  <Icon size={size}>
+    <path d="M5 3.2l7.6 4.8L5 12.8z" />
+  </Icon>
+);
+
+export const EditIcon = ({ size }: P) => (
+  <Icon size={size}>
+    <path d="M10.9 2.9l2.2 2.2-7.6 7.6-2.9.7.7-2.9z" />
+  </Icon>
+);
+
+export const TrashIcon = ({ size }: P) => (
+  <Icon size={size}>
+    <path d="M2.8 4.4h10.4M6.2 4.2V2.8h3.6v1.4M4.2 4.6l.6 8.6h6.4l.6-8.6" />
+  </Icon>
+);

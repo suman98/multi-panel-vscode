@@ -4,7 +4,7 @@ import type { CSSProperties, MutableRefObject } from "react";
 import type { Account, Project, ProjectStatus } from "../types";
 import { parentPath, relativeTime } from "../format";
 import { useMinuteTick, useStableCallback, whenIdle } from "../hooks";
-import { CheckIcon, CloseIcon, MoreIcon, PlusIcon, SearchIcon, SortIcon, StarIcon } from "./icons";
+import { BoltIcon, CheckIcon, CloseIcon, MoreIcon, PlusIcon, SearchIcon, SortIcon, StarIcon } from "./icons";
 
 // The options popover (with its colour picker) is only needed once a ⋯ is
 // clicked. Split it out of the startup bundle, then warm the chunk while the
@@ -34,6 +34,7 @@ interface SidebarProps {
   accounts: Account[];
   onAccount: (id: string, accountId: string | null) => void;
   onManageAccounts: () => void;
+  onShowExtras: () => void;
   codeServerReady: boolean;
 }
 
@@ -465,6 +466,7 @@ export default memo(function Sidebar({
   accounts,
   onAccount,
   onManageAccounts,
+  onShowExtras,
   codeServerReady,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
@@ -747,6 +749,15 @@ export default memo(function Sidebar({
     <aside className="sidebar" style={{ width }}>
       <div className="sidebar-header">
         <h1 className="sidebar-title">Projects</h1>
+        <button
+          className="hdr-btn hdr-extras"
+          onClick={onShowExtras}
+          title="Extras"
+          aria-label="Extras"
+          aria-haspopup="dialog"
+        >
+          <BoltIcon />
+        </button>
         <div className="sidebar-actions">
           <button
             className={"hdr-btn hdr-toggle" + (openOnly ? " active" : "")}

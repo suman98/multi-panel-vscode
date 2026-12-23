@@ -25,7 +25,13 @@
     "allow-remove-account",
     "allow-discover-shell-accounts",
     "allow-adopt-shell-account",
-    "allow-open-external"
+    "allow-open-external",
+    "allow-list-shortcuts",
+    "allow-save-shortcut",
+    "allow-remove-shortcut",
+    "allow-run-shortcut",
+    "allow-set-shortcut-recording",
+    "allow-request-accessibility"
   ],
   "remote": {
     "urls": [
